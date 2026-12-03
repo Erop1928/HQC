@@ -117,13 +117,16 @@ impl HubLink {
 
     /// Sends `mcp.upstream` for the relay of the hub's MCP server `server` (SPEC 0.235):
     /// directly, never through the outbox, and only while connected, since a call to a remote
-    /// service must not be made late. `Err`: refused here, with the tool error to give.
+    /// service must not be made late. `script`: the request is a script's (SPEC 0.320), which
+    /// the session's agent stopping does not end. `Err`: refused here, with the tool error to
+    /// give.
     pub fn mcp_upstream(
         &self,
         session_id: Uuid,
         server: &str,
         method: &str,
         params: serde_json::Value,
+        script: bool,
     ) -> Result<(Uuid, oneshot::Receiver<Outcome>), McpError> {
         use hqc_proto::mcp::error_code;
         if !self.online.load(Ordering::SeqCst) {
@@ -132,7 +135,7 @@ impl HubLink {
                 "the worker is not connected to the hub",
             ));
         }
-        let Some((request_id, rx)) = self.mcp.open_upstream(session_id) else {
+        let Some((request_id, rx)) = self.mcp.open_upstream(session_id, script) else {
             return Err(McpError::new(
                 error_code::UNAVAILABLE,
                 "the session's agent no longer runs",

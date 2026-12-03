@@ -1816,3 +1816,788 @@ fn hqc_card_set_without_a_worker_stops_its_group_and_exits_one() {
     let st = run("sh", &["-c", "hqc-card set a=1; sleep 30"]);
     assert_eq!(st.signal(), Some(libc::SIGTERM), "{st:?}");
 }
+
+// ---- MCP calls from the agent's scripts (SPEC 0.320) ----
+
+/// What a script test sets up: the worker's flag and `[permissions]`, the session's mode and
+/// start payload, and more of the environment's tables.
+struct Setup {
+    flag: bool,
+    mode: &'static str,
+    permissions: String,
+    pid: Option<u32>,
+    runtime: Option<&'static str>,
+    approver: bool,
+    allow_rules: Vec<&'static str>,
+    env_extra: String,
+}
+
+impl Setup {
+    fn new(mode: &'static str) -> Self {
+        Self {
+            flag: true,
+            mode,
+            permissions: String::new(),
+            pid: None,
+            runtime: None,
+            approver: false,
+            allow_rules: vec![],
+            env_extra: String::new(),
+        }
+    }
+}
+
+/// A worker whose environment has `hub_mcp`, with `script_mcp` as asked and `permissions` (the
+/// body of `[permissions]`) as given.
+fn script_config(env: &Env, hub_url: &str, s: &Setup) -> hqc_worker::config::Config {
+    let toml = format!(
+        "{}script_mcp = {}\n[permissions]\n{}\n[environments.mcp]\nhub_mcp = true\n{}\
+         [[env_bindings]]\npath = {:?}\nenvironment = \"mcp\"\n",
+        env.config_toml(hub_url),
+        s.flag,
+        s.permissions,
+        s.env_extra,
+        env.workspace().display().to_string(),
+    );
+    hqc_worker::config::Config::parse(&toml).unwrap()
+}
+
+type ScriptWorld = (Env, FakeHub, RunningWorker, HubConn, Uuid, FakeAdapters);
+
+/// Starts a worker and a session with the hub server `fake` given, as `s` says.
+async fn script_world(s: Setup) -> ScriptWorld {
+    let env = Env::new();
+    let mut hub = FakeHub::start().await;
+    let adapters = FakeAdapters::new();
+    if s.pid.is_some() {
+        adapters.set_pid(s.pid);
+    }
+    adapters.set_mcp_program(std::path::PathBuf::from(binary()));
+    if s.runtime.is_some() {
+        adapters.support(hqc_proto::frame::Runtime::Codex);
+    }
+    let cfg = script_config(&env, &hub.url(), &s);
+    let mut w = start_worker_with(&env, cfg, &adapters);
+    let mut c = hub.accept().await;
+    c.handshake().await;
+    w.wait_status(|st| matches!(st, hqc_worker::connection::Status::Connected { .. }))
+        .await;
+    let sid = Uuid::now_v7();
+    let mut p = start(&env, sid, TOKEN_A);
+    p["mcp_servers"] = json!(["fake"]);
+    p["permission_mode"] = json!(s.mode);
+    if let Some(r) = s.runtime {
+        p["runtime"] = json!(r);
+    }
+    if s.approver {
+        p["approver"] = json!(true);
+    }
+    if !s.allow_rules.is_empty() {
+        p["allow_rules"] = json!(s.allow_rules);
+    }
+    let id = c.frame("session.start", p).await;
+    let ack = c.expect("ack").await;
+    assert_eq!(ack["id"], id.as_str(), "{ack}");
+    (env, hub, w, c, sid, adapters)
+}
+
+async fn script_setup(flag: bool, mode: &'static str, permissions: &str) -> ScriptWorld {
+    let mut s = Setup::new(mode);
+    s.flag = flag;
+    s.permissions = permissions.into();
+    script_world(s).await
+}
+
+/// [`script_setup`] with the agent's process id as the fake adapter reports it at the start.
+async fn script_setup_with(
+    flag: bool,
+    mode: &'static str,
+    permissions: &str,
+    pid: Option<u32>,
+) -> ScriptWorld {
+    let mut s = Setup::new(mode);
+    s.flag = flag;
+    s.permissions = permissions.into();
+    s.pid = pid;
+    script_world(s).await
+}
+
+/// `hqc-worker mcp call <server> <tool> <args>` on the test process's socket, a child of the
+/// test process, which the fake adapter reports as the agent.
+fn script_call(
+    env: &Env,
+    server: &str,
+    tool: &str,
+    args: &str,
+) -> tokio::task::JoinHandle<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(binary());
+    cmd.args(["mcp", "call", server, tool, args, "--socket"])
+        .arg(env.mcp_socket())
+        .env_remove(hqc_worker::mcp::TOKEN_ENV)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    tokio::spawn(async move { cmd.output().await.unwrap() })
+}
+
+fn stderr_of(o: &std::process::Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// Answers the `mcp.upstream` frame that comes next with `result` as the hub does.
+async fn upstream_answer(c: &mut HubConn, result: Value) -> Value {
+    let f = c.expect("mcp.upstream").await;
+    c.send(json!({"id": f["id"], "type": "mcp.result", "payload": {
+        "request_id": f["payload"]["request_id"], "result": {"upstream": result}}}))
+        .await;
+    f
+}
+
+async fn respond(c: &mut HubConn, sid: Uuid, req: &str, option: &str) {
+    c.frame(
+        "approval.response",
+        json!({"session_id": sid, "request_id": req, "option_id": option}),
+    )
+    .await;
+}
+
+fn calls_to_adapter(adapters: &FakeAdapters) -> usize {
+    adapters
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, FakeCall::Approval { .. }))
+        .count()
+}
+
+/// A script of the agent calls the hub's server with no token, in Auto at once; the result is
+/// printed and an `isError` result is exit 1.
+#[tokio::test]
+async fn a_script_the_agent_started_calls_a_hub_server_without_a_token() {
+    let (env, _hub, w, mut c, _sid, _a) = script_setup(true, "auto", "").await;
+    let run = script_call(&env, "fake", "ping", r#"{"x":1}"#);
+    let f = upstream_answer(
+        &mut c,
+        json!({"content": [{"type": "text", "text": "pong"}], "isError": false}),
+    )
+    .await;
+    let up = &f["payload"];
+    assert_eq!(
+        (&up["server"], &up["method"], &up["session_token"]),
+        (&json!("fake"), &json!("tools/call"), &json!(TOKEN_A)),
+        "{f}"
+    );
+    assert_eq!(up["params"], json!({"name": "ping", "arguments": {"x": 1}}));
+    let out = run.await.unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(printed["content"][0]["text"], "pong");
+
+    let run = script_call(&env, "fake", "ping", "{}");
+    upstream_answer(&mut c, json!({"content": [], "isError": true})).await;
+    assert_eq!(run.await.unwrap().status.code(), Some(1));
+    // No card in Auto.
+    assert!(c.maybe("event", Duration::from_millis(300)).await.is_none());
+    w.stop().await;
+}
+
+/// A process that is no descendant of the agent is refused, with no frame to the hub.
+#[tokio::test]
+async fn a_script_outside_the_agents_process_tree_is_refused() {
+    let mut other = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let (env, _hub, w, mut c, _sid, _a) =
+        script_setup_with(true, "auto", "", Some(other.id())).await;
+    let out = script_call(&env, "fake", "ping", "{}").await.unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_of(&out).contains("not part of a session"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(c
+        .maybe("mcp.upstream", Duration::from_millis(300))
+        .await
+        .is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
+    w.stop().await;
+}
+
+/// Without `script_mcp` every call is refused and says which setting.
+#[tokio::test]
+async fn a_script_call_is_refused_where_script_mcp_is_off() {
+    let (env, _hub, w, mut c, _sid, _a) = script_setup(false, "auto", "").await;
+    let out = script_call(&env, "fake", "ping", "{}").await.unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_of(&out).contains("script_mcp"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(c
+        .maybe("mcp.upstream", Duration::from_millis(300))
+        .await
+        .is_none());
+    w.stop().await;
+}
+
+/// `hqc`, a server the session was not given, and a machine server get no frame; a tokenless
+/// connection is served nothing else: no local spec, no call, no reactions.
+#[tokio::test]
+async fn a_script_reaches_hub_servers_only() {
+    let mut setup = Setup::new("auto");
+    setup.env_extra =
+        "[environments.mcp.mcp_servers.local-thing]\ncommand = \"/bin/true\"\n".into();
+    let (env, _hub, w, mut c, _sid, _a) = script_world(setup).await;
+    for (server, why) in [
+        ("hqc", "not reachable from a script"),
+        ("other", "was not given the hub's MCP server other"),
+        ("local-thing", "a server of this machine"),
+    ] {
+        let out = script_call(&env, server, "ping", "{}").await.unwrap();
+        assert_eq!(out.status.code(), Some(2), "{server}");
+        assert!(
+            stderr_of(&out).contains(why),
+            "{server}: {}",
+            stderr_of(&out)
+        );
+    }
+    assert!(c
+        .maybe("mcp.upstream", Duration::from_millis(300))
+        .await
+        .is_none());
+
+    use hqc_worker::mcp::{FromDaemon, ToDaemon};
+    use tokio::net::UnixStream;
+    let s = UnixStream::connect(env.mcp_socket()).await.unwrap();
+    let (r, mut wr) = s.into_split();
+    let mut lines = BufReader::new(r).lines();
+    let send = |m: ToDaemon| format!("{}\n", serde_json::to_string(&m).unwrap());
+    wr.write_all(send(ToDaemon::ScriptHello).as_bytes())
+        .await
+        .unwrap();
+    let ready: FromDaemon =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(ready, FromDaemon::Ready);
+    for m in [
+        ToDaemon::Local {
+            id: 1,
+            server: "x".into(),
+        },
+        ToDaemon::Call {
+            id: 2,
+            tool: "hqc_list_sessions".into(),
+            args: json!({}),
+        },
+        ToDaemon::Reactions { id: 3 },
+    ] {
+        let s = UnixStream::connect(env.mcp_socket()).await.unwrap();
+        let (r, mut wr) = s.into_split();
+        let mut lines = BufReader::new(r).lines();
+        wr.write_all(send(ToDaemon::ScriptHello).as_bytes())
+            .await
+            .unwrap();
+        let _: FromDaemon =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        wr.write_all(send(m.clone()).as_bytes()).await.unwrap();
+        let answer: FromDaemon =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(
+            matches!(answer, FromDaemon::Refused { .. }),
+            "{m:?}: {answer:?}"
+        );
+    }
+    w.stop().await;
+}
+
+/// In Ask a call raises a permission card to the owner and waits: allowed once it runs, the
+/// session answer lets the next call run at once, a deny is a refusal; none of the answers
+/// reaches the adapter.
+#[tokio::test]
+async fn a_script_call_in_ask_mode_goes_through_a_card() {
+    let (env, _hub, w, mut c, sid, adapters) = script_setup(true, "ask", "").await;
+    let run = script_call(&env, "fake", "ping", r#"{"x":1}"#);
+    let ev = event_of(&mut c, "approval.request").await;
+    let p = &ev["payload"]["event"]["payload"];
+    assert_eq!(p["tool"], "mcp__fake__ping");
+    assert_ne!(
+        p["approver_mode"], true,
+        "the owner answers, not an approver"
+    );
+    let ids: Vec<&str> = p["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    for want in ["once", "session", "deny"] {
+        assert!(ids.contains(&want), "{ids:?}");
+    }
+    let req = p["request_id"].as_str().unwrap().to_string();
+    assert!(
+        c.maybe("mcp.upstream", Duration::from_millis(300))
+            .await
+            .is_none(),
+        "nothing goes before the owner answers"
+    );
+    respond(&mut c, sid, &req, "once").await;
+    upstream_answer(&mut c, json!({"content": [], "isError": false})).await;
+    assert_eq!(run.await.unwrap().status.code(), Some(0));
+
+    // Once does not carry over: the next call asks again; "session" lets it run and the one
+    // after it too, with no card.
+    let run = script_call(&env, "fake", "ping", "{}");
+    let ev = event_of(&mut c, "approval.request").await;
+    let req = ev["payload"]["event"]["payload"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    respond(&mut c, sid, &req, "session").await;
+    upstream_answer(&mut c, json!({"content": [], "isError": false})).await;
+    assert_eq!(run.await.unwrap().status.code(), Some(0));
+    // "Allow for this session" is the whole tool, whatever the arguments.
+    let run = script_call(&env, "fake", "ping", r#"{"y":2}"#);
+    upstream_answer(&mut c, json!({"content": [], "isError": false})).await;
+    assert_eq!(run.await.unwrap().status.code(), Some(0));
+    assert!(c.maybe("event", Duration::from_millis(300)).await.is_none());
+
+    // The answer to a card of a script never reaches the adapter.
+    assert_eq!(calls_to_adapter(&adapters), 0);
+    w.stop().await;
+}
+
+/// A deny answer ends the call as a refusal with no frame to the hub.
+#[tokio::test]
+async fn a_denied_script_call_is_a_refusal() {
+    let (env, _hub, w, mut c, sid, adapters) = script_setup(true, "ask", "").await;
+    let run = script_call(&env, "fake", "ping", "{}");
+    let ev = event_of(&mut c, "approval.request").await;
+    let req = ev["payload"]["event"]["payload"]["request_id"]
+        .as_str()
+        .unwrap();
+    c.frame(
+        "approval.response",
+        json!({"session_id": sid, "request_id": req, "option_id": "deny"}),
+    )
+    .await;
+    let out = run.await.unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_of(&out).contains("denied"), "{}", stderr_of(&out));
+    assert!(c
+        .maybe("mcp.upstream", Duration::from_millis(300))
+        .await
+        .is_none());
+    assert_eq!(calls_to_adapter(&adapters), 0);
+    w.stop().await;
+}
+
+/// A `deny` rule of `[permissions]` refuses before any card, in every mode.
+#[tokio::test]
+async fn a_deny_rule_stops_a_script_call() {
+    let (env, _hub, w, mut c, _sid, _a) =
+        script_setup(true, "auto", "deny = [\"mcp__fake__danger\"]").await;
+    let out = script_call(&env, "fake", "danger", "{}").await.unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_of(&out).contains("mcp__fake__danger"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(c
+        .maybe("mcp.upstream", Duration::from_millis(300))
+        .await
+        .is_none());
+    w.stop().await;
+}
+
+/// A live card's script keeps calling after the agent's process is gone (SPEC 0.320): the
+/// session's registration outlives the agent, and a card's script has no turn cap (the session's
+/// mode, Auto here, decides).
+#[tokio::test]
+async fn a_card_script_calls_after_the_agent_stopped() {
+    let (env, hub, w, mut c, sid, _a) = script_setup(true, "auto", "").await;
+    let trigger = env.workspace().join("go");
+    let command = format!(
+        "while [ ! -e {t} ]; do sleep 0.05; done; {bin} mcp call fake ping '{{}}' --socket {sock} \
+         > {out} 2> {err}; echo $? > {code}",
+        t = trigger.display(),
+        bin = binary(),
+        sock = env.mcp_socket().display(),
+        out = env.workspace().join("out").display(),
+        err = env.workspace().join("err").display(),
+        code = env.workspace().join("code").display(),
+    );
+    let mut rt = Runtime::spawn(&env, Some(TOKEN_A));
+    rt.initialize().await;
+    let card = Uuid::now_v7();
+    let ev = start_card(&env, &hub, &mut rt, &mut c, 2, card, &command).await;
+    c.ack_event(&ev, 1).await;
+    // The agent goes.
+    let id = c.frame("session.kill", json!({"session_id": sid})).await;
+    let ack = c.expect("ack").await;
+    assert_eq!(ack["id"], id.as_str());
+    std::fs::write(&trigger, b"1").unwrap();
+    upstream_answer(
+        &mut c,
+        json!({"content": [{"type": "text", "text": "late"}], "isError": false}),
+    )
+    .await;
+    let code = pid_of(&env.workspace().join("code")).await;
+    assert_eq!(code, 0);
+    assert!(std::fs::read_to_string(env.workspace().join("out"))
+        .unwrap()
+        .contains("late"));
+    drop(rt);
+    w.stop().await;
+}
+
+/// In Ask a call that the folder's Claude Code settings allow ("Always allow" of the CLI) runs at
+/// once, with no card.
+#[tokio::test]
+async fn a_script_call_the_folders_settings_allow_runs_in_ask_mode() {
+    let (env, _hub, w, mut c, _sid, _a) = script_setup(true, "ask", "").await;
+    let claude = env.workspace().join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(
+        claude.join("settings.local.json"),
+        r#"{"permissions": {"allow": ["mcp__fake__ping"]}}"#,
+    )
+    .unwrap();
+    let run = script_call(&env, "fake", "ping", "{}");
+    upstream_answer(&mut c, json!({"content": [], "isError": false})).await;
+    assert_eq!(run.await.unwrap().status.code(), Some(0));
+    // Another tool of the server is not covered: it asks.
+    let run = script_call(&env, "fake", "other", "{}");
+    let ev = event_of(&mut c, "approval.request").await;
+    assert_eq!(
+        ev["payload"]["event"]["payload"]["tool"],
+        "mcp__fake__other"
+    );
+    drop(run);
+    w.stop().await;
+}
+
+fn ok_result() -> Value {
+    json!({"content": [], "isError": false})
+}
+
+/// The next permission card of a script's call: its request id and payload.
+async fn script_card(c: &mut HubConn) -> (String, Value) {
+    let ev = event_of(c, "approval.request").await;
+    let p = ev["payload"]["event"]["payload"].clone();
+    (p["request_id"].as_str().unwrap().to_string(), p)
+}
+
+fn option_ids(card: &Value) -> Vec<String> {
+    card["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A script's call runs at once: the frame to the hub, then exit 0, and no card came.
+async fn runs_at_once(env: &Env, c: &mut HubConn, tool: &str) {
+    let run = script_call(env, "fake", tool, "{}");
+    upstream_answer(c, ok_result()).await;
+    assert_eq!(run.await.unwrap().status.code(), Some(0), "{tool}");
+    assert!(c.maybe("event", Duration::from_millis(200)).await.is_none());
+}
+
+/// SPEC 0.320: a deny rule of the folder's `settings.local.json` refuses a call in every mode.
+#[tokio::test]
+async fn a_deny_rule_of_the_folders_settings_refuses_a_script_call() {
+    let (env, _hub, w, mut c, _sid, _a) = script_setup(true, "auto", "").await;
+    let claude = env.workspace().join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(
+        claude.join("settings.local.json"),
+        r#"{"permissions": {"deny": ["mcp__fake__bad"]}}"#,
+    )
+    .unwrap();
+    let out = script_call(&env, "fake", "bad", "{}").await.unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_of(&out).contains("mcp__fake__bad"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(c
+        .maybe("mcp.upstream", Duration::from_millis(300))
+        .await
+        .is_none());
+    runs_at_once(&env, &mut c, "good").await;
+    w.stop().await;
+}
+
+/// SPEC 0.320: an ask rule makes the CLI ask even in `allow_all`, and so it asks for a script.
+#[tokio::test]
+async fn an_ask_rule_asks_a_script_call_even_in_allow_all() {
+    let mut setup = Setup::new("allow_all");
+    setup.permissions = "allow_all = true".into();
+    let (env, _hub, w, mut c, sid, _a) = script_world(setup).await;
+    let claude = env.workspace().join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(
+        claude.join("settings.local.json"),
+        r#"{"permissions": {"ask": ["mcp__fake__ping"]}}"#,
+    )
+    .unwrap();
+    runs_at_once(&env, &mut c, "other").await;
+    let run = script_call(&env, "fake", "ping", "{}");
+    let (req, card) = script_card(&mut c).await;
+    assert_eq!(card["tool"], "mcp__fake__ping");
+    // Nothing the owner allows for later outranks the rule: once and deny only, human only.
+    assert_eq!(option_ids(&card), ["once", "deny"]);
+    assert_eq!(card["ask_rule"], true);
+    assert_eq!(card["human_only"], true);
+    assert!(
+        card["reason"].as_str().unwrap().contains("An ask rule"),
+        "{card}"
+    );
+    // An option the card did not offer is refused on the worker too, and the card stays open.
+    let id = c
+        .frame(
+            "approval.response",
+            json!({"session_id": sid, "request_id": req, "option_id": "session"}),
+        )
+        .await;
+    let err = c.expect("error").await;
+    assert_eq!(err["id"], id.as_str(), "{err}");
+    assert!(
+        err["payload"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("was not offered"),
+        "{err}"
+    );
+    assert!(c
+        .maybe("mcp.upstream", Duration::from_millis(300))
+        .await
+        .is_none());
+    respond(&mut c, sid, &req, "once").await;
+    upstream_answer(&mut c, ok_result()).await;
+    assert_eq!(run.await.unwrap().status.code(), Some(0));
+    w.stop().await;
+}
+
+/// SPEC 0.320: the cap of the agent's running turn holds its script as it holds the agent. In an
+/// Auto session the turn of an input capped at Ask raises a card for a script's call, with the
+/// turn's cap on it; once that turn has ended, the session's mode runs the same call at once.
+#[tokio::test]
+async fn a_capped_turn_holds_its_scripts_call_to_a_card() {
+    use hqc_proto::frame::PermissionMode::{Ask, Auto};
+    use hqc_worker::adapter::AdapterEvent;
+    let (env, _hub, w, mut c, sid, adapters) = script_setup(true, "auto", "").await;
+    let eid = Uuid::now_v7();
+    c.frame(
+        "session.input",
+        json!({"session_id": sid, "event_id": eid, "text": "from another session",
+               "artifact_ids": [], "peer_prefix": [], "permission_cap": "ask"}),
+    )
+    .await;
+    adapters
+        .wait_for("switch down", |c| {
+            c.contains(&FakeCall::PermissionMode(sid, Ask))
+        })
+        .await;
+    adapters.emit(sid, AdapterEvent::PermissionMode(Ask)).await;
+    let input = FakeCall::Input {
+        session_id: sid,
+        event_id: eid,
+    };
+    adapters
+        .wait_for("capped input", |c| c.contains(&input))
+        .await;
+    adapters.accept_input(sid, eid).await;
+
+    let run = script_call(&env, "fake", "ping", "{}");
+    let (req, card) = script_card(&mut c).await;
+    assert_eq!(
+        (&card["tool"], &card["turn_cap"]),
+        (&json!("mcp__fake__ping"), &json!("ask")),
+        "{card}"
+    );
+    respond(&mut c, sid, &req, "once").await;
+    upstream_answer(&mut c, ok_result()).await;
+    assert_eq!(run.await.unwrap().status.code(), Some(0));
+
+    // The turn ends and the session is back in Auto: the call goes to the hub with no card
+    // (nobody answers one here, so a card would leave the frame never sent).
+    adapters.end_turn(sid).await;
+    adapters
+        .wait_for("switch back", |c| {
+            c.contains(&FakeCall::PermissionMode(sid, Auto))
+        })
+        .await;
+    adapters.emit(sid, AdapterEvent::PermissionMode(Auto)).await;
+    let run = script_call(&env, "fake", "ping", "{}");
+    upstream_answer(&mut c, ok_result()).await;
+    assert_eq!(run.await.unwrap().status.code(), Some(0));
+    w.stop().await;
+}
+
+/// SPEC 0.320: an allow rule of `[permissions]` lets a call run in Ask with no card.
+#[tokio::test]
+async fn a_permissions_allow_rule_lets_a_script_call_run_in_ask_mode() {
+    let (env, _hub, w, mut c, _sid, _a) =
+        script_setup(true, "ask", "allow = [\"mcp__fake__ping\"]").await;
+    runs_at_once(&env, &mut c, "ping").await;
+    let run = script_call(&env, "fake", "pong", "{}");
+    let (_, card) = script_card(&mut c).await;
+    assert_eq!(card["tool"], "mcp__fake__pong");
+    drop(run);
+    w.stop().await;
+}
+
+/// What the owner allowed for the session on the agent's own call lets a script's run, and so do
+/// hqc's rules of the folder.
+#[tokio::test]
+async fn the_sessions_and_the_folders_allowances_let_a_script_call_run() {
+    let (env, _hub, w, mut c, _sid, adapters) = script_setup(true, "ask", "").await;
+    adapters.allow_for_session("mcp__fake__ping");
+    runs_at_once(&env, &mut c, "ping").await;
+    w.stop().await;
+
+    let mut setup = Setup::new("ask");
+    setup.allow_rules = vec!["mcp__fake__ping"];
+    let (env, _hub, w, mut c, _sid, _a) = script_world(setup).await;
+    runs_at_once(&env, &mut c, "ping").await;
+    let run = script_call(&env, "fake", "pong", "{}");
+    script_card(&mut c).await;
+    drop(run);
+    w.stop().await;
+}
+
+/// The two all-tools answers are offered for the server and let its other tools run.
+#[tokio::test]
+async fn the_all_tools_answers_of_a_script_card_cover_the_server() {
+    for answer in ["server_session", "server_always"] {
+        let (env, _hub, w, mut c, sid, _a) = script_setup(true, "ask", "").await;
+        let run = script_call(&env, "fake", "ping", "{}");
+        let (req, card) = script_card(&mut c).await;
+        let ids = option_ids(&card);
+        assert!(ids.iter().any(|i| i == "server_session"), "{ids:?}");
+        assert!(ids.iter().any(|i| i == "server_always"), "{ids:?}");
+        respond(&mut c, sid, &req, answer).await;
+        upstream_answer(&mut c, ok_result()).await;
+        assert_eq!(run.await.unwrap().status.code(), Some(0), "{answer}");
+        runs_at_once(&env, &mut c, "another").await;
+        w.stop().await;
+    }
+}
+
+/// One card is open at a time: the second call waits behind it and is decided after the answer.
+#[tokio::test]
+async fn a_second_script_call_waits_behind_the_open_card() {
+    let (env, _hub, w, mut c, sid, _a) = script_setup(true, "ask", "").await;
+    let first = script_call(&env, "fake", "one", "{}");
+    let (req1, card1) = script_card(&mut c).await;
+    assert_eq!(card1["tool"], "mcp__fake__one");
+    let second = script_call(&env, "fake", "two", "{}");
+    assert!(
+        c.maybe("event", Duration::from_millis(500)).await.is_none(),
+        "no second card while the first is open"
+    );
+    respond(&mut c, sid, &req1, "once").await;
+    upstream_answer(&mut c, ok_result()).await;
+    assert_eq!(first.await.unwrap().status.code(), Some(0));
+    let (req2, card2) = script_card(&mut c).await;
+    assert_eq!(card2["tool"], "mcp__fake__two");
+    assert_ne!(req1, req2);
+    respond(&mut c, sid, &req2, "once").await;
+    upstream_answer(&mut c, ok_result()).await;
+    assert_eq!(second.await.unwrap().status.code(), Some(0));
+    w.stop().await;
+}
+
+/// A script that died with its card open: the card is withdrawn and the next call raises its own.
+#[tokio::test]
+async fn the_card_of_a_dead_script_is_withdrawn() {
+    let (env, _hub, w, mut c, _sid, _a) = script_setup(true, "ask", "").await;
+    let run = script_call(&env, "fake", "ping", "{}");
+    let (req1, _) = script_card(&mut c).await;
+    run.abort();
+    let _ = run.await;
+    let ev = event_of(&mut c, "approval.cancel").await;
+    let p = &ev["payload"]["event"]["payload"];
+    assert_eq!(p["request_id"], req1.as_str());
+    assert_eq!(p["reason"], "withdrawn");
+    let next = script_call(&env, "fake", "ping", "{}");
+    let (req2, _) = script_card(&mut c).await;
+    assert_ne!(req1, req2);
+    drop(next);
+    w.stop().await;
+}
+
+/// With an approver the session asks in Auto too; the card is the owner's, never the approver's.
+#[tokio::test]
+async fn an_approvers_session_asks_the_owner_for_a_script_call() {
+    let mut setup = Setup::new("auto");
+    setup.approver = true;
+    let (env, _hub, w, mut c, _sid, _a) = script_world(setup).await;
+    let run = script_call(&env, "fake", "ping", "{}");
+    let (_, card) = script_card(&mut c).await;
+    assert_ne!(card["approver_mode"], true, "{card}");
+    drop(run);
+    w.stop().await;
+}
+
+/// A script of a Codex agent is refused, with the reason.
+#[tokio::test]
+async fn a_script_of_a_codex_agent_is_refused() {
+    let mut setup = Setup::new("auto");
+    setup.runtime = Some("codex");
+    setup.env_extra = "[codex]\ncommand = \"/bin/true\"\nenvironments = [\"mcp\"]\n".into();
+    let (env, _hub, w, mut c, _sid, _a) = script_world(setup).await;
+    let out = script_call(&env, "fake", "ping", "{}").await.unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_of(&out).contains("not supported for this runtime"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(c
+        .maybe("mcp.upstream", Duration::from_millis(300))
+        .await
+        .is_none());
+    w.stop().await;
+}
+
+/// The proof is the chain of parents: once the card's shell has exited, what it left behind
+/// (`cmd &` after the script ended; it ignores the TERM the card's end sends its group, as a
+/// daemon would) is a stranger and is refused.
+#[tokio::test]
+async fn a_process_the_cards_shell_left_behind_is_refused() {
+    let (env, hub, w, mut c, _sid, _a) = script_setup(true, "auto", "").await;
+    let code = env.workspace().join("code");
+    let err = env.workspace().join("err");
+    let command = format!(
+        "( trap '' TERM; sleep 1; {bin} mcp call fake ping '{{}}' --socket {sock} > /dev/null 2> {err}; \
+         echo $? > {code} ) &",
+        bin = binary(),
+        sock = env.mcp_socket().display(),
+        err = err.display(),
+        code = code.display(),
+    );
+    let mut rt = Runtime::spawn(&env, Some(TOKEN_A));
+    rt.initialize().await;
+    let ev = start_card(&env, &hub, &mut rt, &mut c, 2, Uuid::now_v7(), &command).await;
+    c.ack_event(&ev, 1).await;
+    assert_eq!(pid_of(&code).await, 2);
+    assert!(
+        std::fs::read_to_string(&err)
+            .unwrap()
+            .contains("not part of"),
+        "{:?}",
+        std::fs::read_to_string(&err)
+    );
+    assert!(c
+        .maybe("mcp.upstream", Duration::from_millis(300))
+        .await
+        .is_none());
+    drop(rt);
+    w.stop().await;
+}

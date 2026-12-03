@@ -13,7 +13,8 @@
 //! - The relay's requests come as `mcp.upstream`; the hub checks the session token, that the
 //!   server is the owner's and the session's project's, and makes the call over Streamable
 //!   HTTP. One MCP session per hqc session and server (a server may keep state in it), opened on
-//!   the first request and closed when the agent's process stops or after an hour unused.
+//!   the first request and closed when the agent's process stops or after an hour unused; a
+//!   script of the session that calls after that (SPEC 0.320) opens a new one.
 //!   `serverInfo`, `instructions` and `tools/list` are cached per server for an hour.
 //! - A result over [`UPSTREAM_INLINE`] is stored as a short-lived artifact of the owner, linked
 //!   to the session, which the relay downloads; over [`UPSTREAM_MAX`] the call is a tool error.
