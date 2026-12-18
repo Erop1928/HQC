@@ -25,7 +25,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE: ghcr.io/drzlo13/hqc-hub
+  # Fork: the image of this fork's android-app branch, for its owner's hub.
+  IMAGE: ghcr.io/erop1928/hqc-hub
 
 jobs:
   image:
@@ -107,6 +108,7 @@ jobs:
           tags: |
             type=raw,value=sha-${{ steps.src.outputs.short }}
             type=raw,value=master,enable=${{ steps.src.outputs.is_master }}
+            type=raw,value=android-app,enable=${{ github.ref_name == 'android-app' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ steps.ver.outputs.release == 'true' }}
